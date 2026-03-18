@@ -1,0 +1,269 @@
+//@version=5
+strategy("ORB 09:15–09:30 | EMA Filter | Break + Retest | 1:1 RR (Both Sides)",
+     overlay = true,
+     initial_capital = 200000,
+     pyramiding = 0,
+     commission_type = strategy.commission.cash_per_order,
+     commission_value = 0)
+ 
+//==================== Inputs ====================//
+sessTrade   = input.session("0915-1530", "Trading Session (NSE)")
+sessOR      = input.session("0915-0930", "Opening Range Window")
+buf         = input.float(2.0, "Breakout Buffer (pts)", step = 0.25)
+slBuf       = input.float(0.0, "SL Extra Buffer (pts)", step = 0.25)
+needClose   = input.bool(true, "Retest candle must close back in breakout direction?")
+onlyTrend   = input.bool(true, "Trade with trend (EMA9/EMA15)?")
+ 
+trendSide         = input.string("Both", "Allowed side", options = ["Both","LongOnly","ShortOnly"])
+onePerDay         = input.bool(true, "Max 1 trade/day")
+drawLevels        = input.bool(true, "Draw OR / Entry / SL / TP levels")
+showTinyTriangles = input.bool(false, "Show tiny L/S triangles")
+showEntryLabels   = input.bool(true, "Show big BUY/SELL labels")
+showExitLabels    = input.bool(true, "Show EXIT labels (TP/SL)")
+minORPts          = input.float(5.0, "Min OR height to allow trades (pts)", step = 0.25)
+ 
+//==================== Helpers & Session ====================//
+inTradeSess = not na(time(timeframe.period, sessTrade))
+inOR        = not na(time(timeframe.period, sessOR))
+newDay      = ta.change(time("D"))
+ 
+//==================== EMAs & Trend Filter ====================//
+ema9  = ta.ema(close, 9)
+ema15 = ta.ema(close, 15)
+downTrend = ema9 < ema15
+upTrend   = ema9 > ema15
+ 
+//==================== OR Tracking ====================//
+var float orH = na
+var float orL = na
+ 
+// Reset at the start of a new day
+if newDay
+    orH := na
+    orL := na
+ 
+// Build OR during the OR window
+if inOR
+    orH := na(orH) ? high : math.max(orH, high)
+    orL := na(orL) ? low  : math.min(orL, low)
+ 
+//==================== Trade Management Flags ====================//
+var bool tradedToday         = false
+var bool waitingLongRetest   = false
+var bool waitingShortRetest  = false
+ 
+// Reset per day
+if newDay
+    tradedToday        := false
+    waitingLongRetest  := false
+    waitingShortRetest := false
+ 
+// Also reset waiting states while OR is forming
+if inOR
+    waitingLongRetest  := false
+    waitingShortRetest := false
+ 
+//==================== Side & Trend Permissions ====================//
+allowedLongBySide  = trendSide == "Both" or trendSide == "LongOnly"
+allowedShortBySide = trendSide == "Both" or trendSide == "ShortOnly"
+ 
+trendOkLong  = not onlyTrend or upTrend
+trendOkShort = not onlyTrend or downTrend
+ 
+allowedLong  = allowedLongBySide  and trendOkLong
+allowedShort = allowedShortBySide and trendOkShort
+ 
+//==================== Break + Retest Logic ====================//
+// Only consider breakouts after OR window ends and within trade session
+orReady      = not na(orH) and not na(orL)
+orHeightOK   = orReady ? (orH - orL) >= minORPts : false
+readyToTrade = inTradeSess and not inOR and orReady and orHeightOK
+ 
+// 1) Detect initial breakout beyond OR by buffer
+breakLong  = readyToTrade and high > (orH + buf)
+breakShort = readyToTrade and low  < (orL - buf)
+ 
+if breakLong
+    waitingLongRetest  := true
+    waitingShortRetest := false  // Cancel opposite
+ 
+if breakShort
+    waitingShortRetest := true
+    waitingLongRetest  := false   // Cancel opposite
+ 
+// 2) Retest: price comes back to the level, then validates in breakout direction
+retestTouchLong  = waitingLongRetest  and low  <= orH
+retestTouchShort = waitingShortRetest and high >= orL
+ 
+retestOkLong  = retestTouchLong  and (not needClose or close > orH)
+retestOkShort = retestTouchShort and (not needClose or close < orL)
+ 
+// Enforce one trade/day (optional) and avoid new entries while in a position
+canEnter = (not onePerDay or not tradedToday) and strategy.position_size == 0
+ 
+//==================== Orders & Exits (1:1 RR) ====================//
+longEntrySignal  = retestOkLong  and allowedLong  and canEnter
+shortEntrySignal = retestOkShort and allowedShort and canEnter
+ 
+// Pre-compute level-based SL anchors around OR
+longSLLevel  = orH - slBuf
+shortSLLevel = orL + slBuf
+ 
+if longEntrySignal
+    strategy.entry("L", strategy.long)
+    tradedToday        := true
+    waitingLongRetest  := false
+    waitingShortRetest := false
+ 
+if shortEntrySignal
+    strategy.entry("S", strategy.short)
+    tradedToday        := true
+    waitingShortRetest := false
+    waitingLongRetest  := false
+ 
+// Attach 1:1 RR exits relative to entry and SL level
+// LONG side
+if strategy.position_size > 0
+    longStop  = longSLLevel
+    longLimit = 2.0 * strategy.position_avg_price - longStop
+    strategy.exit("L-Exit", from_entry="L", stop=longStop, limit=longLimit)
+ 
+// SHORT side
+if strategy.position_size < 0
+    shortStop  = shortSLLevel
+    shortLimit = 2.0 * strategy.position_avg_price - shortStop
+    strategy.exit("S-Exit", from_entry="S", stop=shortStop, limit=shortLimit)
+ 
+//==================== Plots & Visuals ====================//
+plot(ema9,  "EMA 9",  color = color.new(color.orange, 0))
+plot(ema15, "EMA 15", color = color.new(color.blue,   0))
+ 
+plot(orH, "OR High", color = color.new(color.teal, 0),  linewidth = 2, style = plot.style_linebr)
+plot(orL, "OR Low",  color = color.new(color.red,  0),  linewidth = 2, style = plot.style_linebr)
+ 
+// ---------- Optional: Reference levels for Entry/SL/TP ----------
+if drawLevels and readyToTrade
+    longEntryRef  = orH + buf
+    longSLRef     = orH - slBuf
+    longTPRef     = 2.0 * longEntryRef - longSLRef
+ 
+    shortEntryRef = orL - buf
+    shortSLRef    = orL + slBuf
+    shortTPRef    = 2.0 * shortEntryRef - shortSLRef
+ 
+    // helper lines (faint)
+    line.new(bar_index-1, longEntryRef,  bar_index, longEntryRef,  extend=extend.right, color=color.new(color.green, 85))
+    line.new(bar_index-1, longSLRef,     bar_index, longSLRef,     extend=extend.right, color=color.new(color.maroon, 85))
+    line.new(bar_index-1, longTPRef,     bar_index, longTPRef,     extend=extend.right, color=color.new(color.lime,   85))
+ 
+    line.new(bar_index-1, shortEntryRef, bar_index, shortEntryRef, extend=extend.right, color=color.new(color.red,    85))
+    line.new(bar_index-1, shortSLRef,    bar_index, shortSLRef,    extend=extend.right, color=color.new(color.orange, 85))
+    line.new(bar_index-1, shortTPRef,    bar_index, shortTPRef,    extend=extend.right, color=color.new(color.aqua,   85))
+ 
+// ---------- Persistent OR lines ----------
+var line orHLine = na
+var line orLLine = na
+ 
+// On OR window end, draw horizontal lines
+if ta.barssince(inOR) == 1  // OR just ended
+    if na(orHLine)
+        orHLine := line.new(bar_index, orH, bar_index + 1, orH, extend=extend.right, color=color.teal, width=2)
+        orLLine := line.new(bar_index, orL, bar_index + 1, orL, extend=extend.right, color=color.red,  width=2)
+    else
+        // reset/update existing lines
+        line.set_x1(orHLine, bar_index), line.set_y1(orHLine, orH)
+        line.set_x2(orHLine, bar_index + 1), line.set_y2(orHLine, orH)
+        line.set_x1(orLLine, bar_index), line.set_y1(orLLine, orL)
+        line.set_x2(orLLine, bar_index + 1), line.set_y2(orLLine, orL)
+ 
+//==================== ENTRY MARKERS (Global scope, gated) ====================//
+plotshape(showTinyTriangles and longEntrySignal,  title="Long Signal",  style=shape.triangleup,   color=color.new(color.green, 0), location=location.belowbar, size=size.tiny, text="L")
+plotshape(showTinyTriangles and shortEntrySignal, title="Short Signal", style=shape.triangledown, color=color.new(color.red,   0), location=location.abovebar, size=size.tiny, text="S")
+ 
+plotshape(showEntryLabels and longEntrySignal,  title="BUY",  style=shape.labelup,   text="BUY",  color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
+plotshape(showEntryLabels and shortEntrySignal, title="SELL", style=shape.labeldown, text="SELL", color=color.new(color.red,   0), textcolor=color.white, location=location.abovebar, size=size.small)
+ 
+//==================== EXIT CLASSIFICATION (TP vs SL, Robust) ====================//
+// Track which level was touched first while position is open.
+var string curSide = ""          // "L" or "S"
+var float  curEntry = na
+var float  curTP    = na
+var float  curSL    = na
+var int    tpBarIndex = na
+var int    slBarIndex = na
+ 
+// Detect position opening
+openedLong  = strategy.position_size > 0 and nz(strategy.position_size[1]) <= 0
+openedShort = strategy.position_size < 0 and nz(strategy.position_size[1]) >= 0
+ 
+if openedLong
+    curSide     := "L"
+    curEntry    := close
+    curSL       := longSLLevel
+    curTP       := 2.0 * curEntry - curSL
+    tpBarIndex  := na
+    slBarIndex  := na
+ 
+if openedShort
+    curSide     := "S"
+    curEntry    := close
+    curSL       := shortSLLevel
+    curTP       := 2.0 * curEntry - curSL
+    tpBarIndex  := na
+    slBarIndex  := na
+ 
+// While open, capture FIRST touch
+if strategy.position_size > 0 and curSide == "L"
+    if na(tpBarIndex) and high >= curTP
+        tpBarIndex := bar_index
+    if na(slBarIndex) and low <= curSL
+        slBarIndex := bar_index
+ 
+if strategy.position_size < 0 and curSide == "S"
+    if na(tpBarIndex) and low <= curTP
+        tpBarIndex := bar_index
+    if na(slBarIndex) and high >= curSL
+        slBarIndex := bar_index
+ 
+// Detect position close
+posNow  = strategy.position_size
+posPrev = nz(strategy.position_size[1])
+closedLong  = (posPrev > 0 and posNow == 0)
+closedShort = (posPrev < 0 and posNow == 0)
+ 
+// Decide which hit first
+longTPHit  = closedLong  and curSide == "L" and (not na(tpBarIndex)) and (na(slBarIndex) or tpBarIndex < slBarIndex)
+longSLHit  = closedLong  and curSide == "L" and (not na(slBarIndex)) and (na(tpBarIndex) or slBarIndex < tpBarIndex)
+longBoth   = closedLong  and curSide == "L" and (not na(tpBarIndex)) and (tpBarIndex == slBarIndex)
+ 
+shortTPHit = closedShort and curSide == "S" and (not na(tpBarIndex)) and (na(slBarIndex) or tpBarIndex < slBarIndex)
+shortSLHit = closedShort and curSide == "S" and (not na(slBarIndex)) and (na(tpBarIndex) or slBarIndex < tpBarIndex)
+shortBoth  = closedShort and curSide == "S" and (not na(tpBarIndex)) and (tpBarIndex == slBarIndex)
+ 
+// After close, reset trackers
+if closedLong or closedShort
+    curSide    := ""
+    curEntry   := na
+    curTP      := na
+    curSL      := na
+    tpBarIndex := na
+    slBarIndex := na
+ 
+//==================== EXIT LABELS (Global scope, gated) ====================//
+plotshape(showExitLabels and longTPHit,   title="Long TP",   style=shape.labeldown, text="TP (Long)",   color=color.new(color.lime, 0),   textcolor=color.black, location=location.abovebar, size=size.tiny)
+plotshape(showExitLabels and longSLHit,   title="Long SL",   style=shape.labeldown, text="SL (Long)",   color=color.new(color.maroon, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showExitLabels and longBoth,    title="Long Both", style=shape.labeldown, text="Both (L)",    color=color.new(color.gray, 0),   textcolor=color.white, location=location.abovebar, size=size.tiny)
+ 
+plotshape(showExitLabels and shortTPHit,  title="Short TP",  style=shape.labelup,   text="TP (Short)",  color=color.new(color.aqua, 0),   textcolor=color.black, location=location.belowbar, size=size.tiny)
+plotshape(showExitLabels and shortSLHit,  title="Short SL",  style=shape.labelup,   text="SL (Short)",  color=color.new(color.orange, 0), textcolor=color.black, location=location.belowbar, size=size.tiny)
+plotshape(showExitLabels and shortBoth,   title="Short Both",style=shape.labelup,   text="Both (S)",    color=color.new(color.gray, 0),   textcolor=color.white, location=location.belowbar, size=size.tiny)
+ 
+//==================== Alerts ====================//
+alertcondition(longEntrySignal,  title="Long Entry",  message="ORB Long BUY triggered (break + retest).")
+alertcondition(shortEntrySignal, title="Short Entry", message="ORB Short SELL triggered (break + retest).")
+alertcondition(longTPHit,        title="Long TP Hit", message="ORB Long Take Profit hit.")
+alertcondition(longSLHit,        title="Long SL Hit", message="ORB Long Stop Loss hit.")
+alertcondition(longBoth,         title="Long Both",   message="ORB Long: Both TP & SL touched same bar (ambiguous).")
+alertcondition(shortTPHit,       title="Short TP Hit", message="ORB Short Take Profit hit.")
+alertcondition(shortSLHit,       title="Short SL Hit", message="ORB Short Stop Loss hit.")
+alertcondition(shortBoth,        title="Short Both",   message="ORB Short: Both TP & SL touched same bar (ambiguous).")
